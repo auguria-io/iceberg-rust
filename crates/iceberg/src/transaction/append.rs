@@ -258,6 +258,18 @@ impl MergeAppendAction {
         self
     }
 
+    /// Set whether to check that no added file is already live in the table.
+    ///
+    /// The check is on by default and reads every manifest of the current
+    /// snapshot. A caller that already knows the files are new (for example,
+    /// one that commits against an exact base and records what it appended
+    /// in the same catalog update) can turn it off. Same as
+    /// [`FastAppendAction::set_check_duplicate`].
+    pub fn set_check_duplicate(mut self, v: bool) -> Self {
+        self.check_duplicate = v;
+        self
+    }
+
     pub fn set_snapshot_properties(mut self, snapshot_properties: HashMap<String, String>) -> Self {
         let target_size_bytes: u32 = snapshot_properties
             .get(MANIFEST_TARGET_SIZE_BYTES)
