@@ -17,7 +17,6 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1001,9 +1000,34 @@ partition_struct: {:?}, partition_type: {:?}",
     }
 }
 
+/// How a merge append chooses which manifests to merge.
+///
+/// Both rules group manifests by partition spec and pack each group
+/// first-fit into bins of `commit.manifest.target-size-bytes`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ManifestMergeRule {
+    /// Merge every bin of two or more manifests, except a bin holding a
+    /// manifest written by this commit while it has fewer than
+    /// `commit.manifest.min-count-to-merge` members.
+    #[default]
+    Packed,
+    /// Bound how often an entry is rewritten. A manifest of at least half the
+    /// target size is sealed and never merged again. The others are packed,
+    /// and a bin is merged only when it holds `min-count-to-merge` manifests
+    /// or is nine tenths full. An entry is then written by its own commit, by
+    /// one or two merges while its manifest grows, and once more into a
+    /// sealed manifest, so append cost stays flat as the table grows.
+    ///
+    /// Under [`ManifestMergeRule::Packed`] a bin that has filled with older
+    /// manifests is merged on every commit that adds to it, so a busy table
+    /// rewrites a growing manifest of up to the target size on each append.
+    SealedSize,
+}
+
 pub(crate) struct MergeManifestProcess {
     target_size_bytes: u32,
     min_count_to_merge: u32,
+    rule: ManifestMergeRule,
 }
 
 impl MergeManifestProcess {
@@ -1011,7 +1035,13 @@ impl MergeManifestProcess {
         Self {
             target_size_bytes,
             min_count_to_merge,
+            rule: ManifestMergeRule::default(),
         }
+    }
+
+    pub fn with_rule(mut self, rule: ManifestMergeRule) -> Self {
+        self.rule = rule;
+        self
     }
 }
 
@@ -1027,11 +1057,12 @@ impl ManifestProcess for MergeManifestProcess {
             .partition(|manifest| matches!(manifest.content, ManifestContentType::Data));
 
         let mut data_manifest = {
-            let manifest_merge_manager = MergeManifestManager::new(
-                self.target_size_bytes,
-                self.min_count_to_merge,
-                ManifestContentType::Data,
-            );
+            let manifest_merge_manager = MergeManifestManager {
+                target_size_bytes: self.target_size_bytes,
+                min_count_to_merge: self.min_count_to_merge,
+                content: ManifestContentType::Data,
+                rule: self.rule,
+            };
             manifest_merge_manager
                 .merge_manifest(snapshot_produce, unmerge_data_manifest)
                 .await?
@@ -1046,21 +1077,10 @@ struct MergeManifestManager {
     target_size_bytes: u32,
     min_count_to_merge: u32,
     content: ManifestContentType,
+    rule: ManifestMergeRule,
 }
 
 impl MergeManifestManager {
-    pub fn new(
-        target_size_bytes: u32,
-        min_count_to_merge: u32,
-        content: ManifestContentType,
-    ) -> Self {
-        Self {
-            target_size_bytes,
-            min_count_to_merge,
-            content,
-        }
-    }
-
     fn group_by_spec(&self, manifests: Vec<ManifestFile>) -> BTreeMap<i32, Vec<ManifestFile>> {
         let mut grouped_manifests = BTreeMap::new();
         for manifest in manifests {
@@ -1112,64 +1132,76 @@ impl MergeManifestManager {
         writer.write_manifest_file().await
     }
 
+    /// Decides, bin by bin, which manifests of one partition spec to merge.
+    /// Returns each bin with `true` when it is to be merged.
+    fn plan_group(
+        &self,
+        first_manifest: &ManifestFile,
+        group_manifests: Vec<ManifestFile>,
+    ) -> Vec<(Vec<ManifestFile>, bool)> {
+        let packer: ListPacker<ManifestFile> = ListPacker::new(self.target_size_bytes);
+        let weight = |manifest: &ManifestFile| manifest.manifest_length as u32;
+        let min_count = self.min_count_to_merge as usize;
+
+        match self.rule {
+            ManifestMergeRule::Packed => packer
+                .pack(group_manifests, weight)
+                .into_iter()
+                .map(|bin| {
+                    //  if the bin has the first manifest (the new data files or an appended manifest file) then only
+                    //  merge it if the number of manifests is above the minimum count. this is applied only to bins
+                    //  with an in-memory manifest so that large manifests don't prevent merging older groups.
+                    let held_back = bin.contains(first_manifest) && bin.len() < min_count;
+                    let merge = bin.len() > 1 && !held_back;
+                    (bin, merge)
+                })
+                .collect(),
+            ManifestMergeRule::SealedSize => {
+                let target = u64::from(self.target_size_bytes);
+                let (sealed, open): (Vec<_>, Vec<_>) = group_manifests
+                    .into_iter()
+                    .partition(|manifest| manifest.manifest_length as u64 >= target / 2);
+                let full = target * 9 / 10;
+
+                let open_bins = packer.pack(open, weight).into_iter().map(|bin| {
+                    let size: u64 = bin.iter().map(|m| m.manifest_length as u64).sum();
+                    let merge = bin.len() > 1 && (bin.len() >= min_count || size >= full);
+                    (bin, merge)
+                });
+                sealed
+                    .into_iter()
+                    .map(|manifest| (vec![manifest], false))
+                    .chain(open_bins)
+                    .collect()
+            }
+        }
+    }
+
     async fn merge_group(
         &self,
         snapshot_produce: &mut SnapshotProducer<'_>,
+        spec_id: i32,
         first_manifest: &ManifestFile,
         group_manifests: Vec<ManifestFile>,
     ) -> Result<Vec<ManifestFile>> {
-        let packer: ListPacker<ManifestFile> = ListPacker::new(self.target_size_bytes);
-        let manifest_bins =
-            packer.pack(group_manifests, |manifest| manifest.manifest_length as u32);
+        let snapshot_id = snapshot_produce.snapshot_id;
+        let file_io = snapshot_produce.table.file_io().clone();
 
-        let manifest_merge_futures = manifest_bins
-            .into_iter()
-            .map(|manifest_bin| {
-                if manifest_bin.len() == 1 {
-                    Ok(Box::pin(async { Ok(manifest_bin) })
-                        as Pin<
-                            Box<dyn Future<Output = Result<Vec<ManifestFile>>> + Send>,
-                        >)
-                }
-                //  if the bin has the first manifest (the new data files or an appended manifest file) then only
-                //  merge it if the number of manifests is above the minimum count. this is applied only to bins
-                //  with an in-memory manifest so that large manifests don't prevent merging older groups.
-                else if manifest_bin
-                    .iter()
-                    .any(|manifest| manifest == first_manifest)
-                    && manifest_bin.len() < self.min_count_to_merge as usize
-                {
-                    Ok(Box::pin(async { Ok(manifest_bin) })
-                        as Pin<
-                            Box<dyn Future<Output = Result<Vec<ManifestFile>>> + Send>,
-                        >)
-                } else {
-                    let writer = snapshot_produce.new_manifest_writer(self.content, snapshot_produce.table.metadata().default_partition_spec_id())?;
-                    let snapshot_id = snapshot_produce.snapshot_id;
-                    let file_io = snapshot_produce.table.file_io().clone();
-                    Ok((Box::pin(async move {
-                        Ok(vec![
-                            self.merge_bin(
-                                snapshot_id,
-                                file_io,
-                                manifest_bin,
-                                writer,
-                            )
-                            .await?,
-                        ])
-                    }))
-                        as Pin<Box<dyn Future<Output = Result<Vec<ManifestFile>>> + Send>>)
-                }
-            })
-            .collect::<Result<Vec<Pin<Box<dyn Future<Output = Result<Vec<ManifestFile>>> + Send>>>>>()?;
+        let mut kept = Vec::new();
+        let mut merges = Vec::new();
+        for (bin, merge) in self.plan_group(first_manifest, group_manifests) {
+            if merge {
+                // Every manifest of the bin has this spec, so the merged one
+                // must too, whatever the table's default spec is now.
+                let writer = snapshot_produce.new_manifest_writer(self.content, spec_id)?;
+                merges.push(self.merge_bin(snapshot_id, file_io.clone(), bin, writer));
+            } else {
+                kept.extend(bin);
+            }
+        }
 
-        let merged_bins: Vec<Vec<ManifestFile>> =
-            futures::future::join_all(manifest_merge_futures.into_iter())
-                .await
-                .into_iter()
-                .collect::<Result<Vec<_>>>()?;
-
-        Ok(merged_bins.into_iter().flatten().collect())
+        kept.extend(futures::future::try_join_all(merges).await?);
+        Ok(kept)
     }
 
     pub(crate) async fn merge_manifest(
@@ -1186,9 +1218,9 @@ impl MergeManifestManager {
         let group_manifests = self.group_by_spec(manifests);
 
         let mut merge_manifests = vec![];
-        for (_spec_id, manifests) in group_manifests.into_iter().rev() {
+        for (spec_id, manifests) in group_manifests.into_iter().rev() {
             merge_manifests.extend(
-                self.merge_group(snapshot_produce, &first_manifest, manifests)
+                self.merge_group(snapshot_produce, spec_id, &first_manifest, manifests)
                     .await?,
             );
         }

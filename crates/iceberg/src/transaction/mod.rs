@@ -58,6 +58,7 @@ mod append;
 
 pub use append::FastAppendAction;
 pub use rewrite_manifests::RewriteManifestsAction;
+pub use snapshot::ManifestMergeRule;
 pub use update_schema::UpdateSchemaAction;
 mod manifest_filter;
 
