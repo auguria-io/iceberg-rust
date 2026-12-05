@@ -157,3 +157,28 @@ async fn a_stale_base_is_still_refused() {
         other => panic!("expected contended, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn a_rewrite_of_more_than_the_table_holds_is_refused_without_panicking() {
+    let (catalog, ident) = seeded().await;
+    let base = catalog.load_table_exact(&ident).await.unwrap();
+    let table = base.table().clone();
+    // The table holds 2 files (20 records); the rewrite names 5 that are not
+    // live (50 records). The snapshot totals would go below zero.
+    let gone: Vec<_> = (0..5)
+        .map(|i| data_file(&table, &format!("memory:///data/gone-{i}.parquet"), DAY, Some("fw")))
+        .collect();
+    let tx = Transaction::new(&table);
+    let tx = tx
+        .rewrite_files()
+        .delete_files(gone)
+        .add_data_files([data_file(&table, "memory:///data/out.parquet", DAY, Some("fw"))])
+        .apply(tx)
+        .unwrap();
+    match tx.commit_exact_base(&catalog, base).await {
+        Err(ExactCommitError::BeforeCas { source }) => {
+            assert!(source.to_string().contains("not in the current snapshot"), "{source}");
+        }
+        other => panic!("expected a refusal before the CAS, got {other:?}"),
+    }
+}
