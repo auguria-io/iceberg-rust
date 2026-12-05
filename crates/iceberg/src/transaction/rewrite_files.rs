@@ -299,9 +299,9 @@ impl SnapshotProduceOperation for RewriteFilesOperation {
         })
     }
 
-    /// Carries every manifest of the snapshot forward, except that one holding
-    /// a live removed file is written again with its other live entries as
-    /// `Existing`. Dead entries of a touched manifest are dropped: carrying
+    /// Carries every manifest of the snapshot that has live entries forward,
+    /// except that one holding a live removed file is written again with its
+    /// other live entries as `Existing`. Dead entries of a touched manifest are dropped: carrying
     /// them would list a removed file again, and a later rewrite of the same
     /// manifest would bring it back to life.
     async fn existing_manifest(
@@ -337,9 +337,17 @@ impl SnapshotProduceOperation for RewriteFilesOperation {
             .load_manifest_list(&file_io, snapshot_produce.table.metadata())
             .await?;
 
-        // Read the manifests that may hold a removed file, a bounded number at
-        // a time and in list order; carry the others forward unread.
-        let mut manifests = futures::stream::iter(manifest_list.entries().iter().cloned())
+        // Drop manifests with no live entries: a delete-only manifest belongs
+        // to the snapshot that wrote it, as in the append path. Read the
+        // manifests that may hold a removed file, a bounded number at a time
+        // and in list order; carry the others forward unread.
+        let live_manifests: Vec<ManifestFile> = manifest_list
+            .entries()
+            .iter()
+            .filter(|m| m.has_added_files() || m.has_existing_files())
+            .cloned()
+            .collect();
+        let mut manifests = futures::stream::iter(live_manifests)
             .map(|manifest_file| {
                 let file_io = file_io.clone();
                 let may_hold = self.pruner.may_hold(&manifest_file);

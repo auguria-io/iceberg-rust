@@ -372,3 +372,36 @@ async fn wrong_hints_fail_the_commit() {
     assert_eq!(table.metadata_location().map(str::to_string), location);
     assert_eq!(live_paths(&table).await, names(&["s1", "s2"]));
 }
+
+/// A rewrite's delete-only manifest belongs to that rewrite's snapshot. The
+/// next rewrite must not carry it forward, or consecutive rewrites on a table
+/// with no appends between them pile up dead manifests.
+#[tokio::test]
+async fn consecutive_rewrites_do_not_keep_old_delete_only_manifests() {
+    let (catalog, ident) = memory_table("delete-only").await;
+    append(&catalog, &ident, &[("f0", 1, Some("fw"))]).await;
+
+    const ROUNDS: usize = 8;
+    for i in 0..ROUNDS {
+        let table = catalog.load_table(&ident).await.unwrap();
+        let tx = Transaction::new(&table);
+        let tx = tx
+            .rewrite_files()
+            .delete_files([file(&table, &format!("f{i}"), 1, Some("fw"))])
+            .add_data_files([file(&table, &format!("f{}", i + 1), 1, Some("fw"))])
+            .apply(tx)
+            .unwrap();
+        commit(&catalog, tx).await;
+    }
+
+    let table = catalog.load_table(&ident).await.unwrap();
+    assert_eq!(live_paths(&table).await, names(&[&format!("f{ROUNDS}")]));
+    let snapshot_id = table.metadata().current_snapshot_id().unwrap();
+    let delete_only: Vec<ManifestFile> = manifests(&table)
+        .await
+        .into_iter()
+        .filter(|m| !m.has_added_files() && !m.has_existing_files())
+        .collect();
+    assert_eq!(delete_only.len(), 1, "{delete_only:#?}");
+    assert_eq!(delete_only[0].added_snapshot_id, snapshot_id);
+}
