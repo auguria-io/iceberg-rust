@@ -1368,7 +1368,7 @@ mod tests {
             vec![],
         );
 
-        let summary = producer.summary(&RewriteFilesOperation).unwrap();
+        let summary = producer.summary(&RewriteFilesOperation::default()).unwrap();
         assert_eq!(summary.operation, Operation::Replace);
         let props = &summary.additional_properties;
 
