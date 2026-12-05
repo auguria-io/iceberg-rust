@@ -258,6 +258,22 @@ impl MergeAppendAction {
         self
     }
 
+    /// Set whether to check that no added file is already live in the table.
+    ///
+    /// The check is on by default and reads every manifest of the current
+    /// snapshot. A caller that already knows the files are new (for example,
+    /// one that commits against an exact base and records what it appended
+    /// in the same catalog update) can turn it off. Same as
+    /// [`FastAppendAction::set_check_duplicate`].
+    ///
+    /// Either way the check compares added files with the table only, not
+    /// with each other: the caller must not add the same path twice in one
+    /// action. Debug builds assert that.
+    pub fn set_check_duplicate(mut self, v: bool) -> Self {
+        self.check_duplicate = v;
+        self
+    }
+
     pub fn set_snapshot_properties(mut self, snapshot_properties: HashMap<String, String>) -> Self {
         let target_size_bytes: u32 = snapshot_properties
             .get(MANIFEST_TARGET_SIZE_BYTES)
@@ -314,6 +330,16 @@ impl TransactionAction for MergeAppendAction {
         // validate added files
         snapshot_producer.validate_added_data_files(&self.added_data_files)?;
         snapshot_producer.validate_added_data_files(&self.added_delete_files)?;
+        debug_assert!(
+            {
+                let mut paths = std::collections::HashSet::new();
+                self.added_data_files
+                    .iter()
+                    .chain(&self.added_delete_files)
+                    .all(|file| paths.insert(file.file_path()))
+            },
+            "MergeAppendAction adds the same path more than once"
+        );
 
         // Checks duplicate files
         if self.check_duplicate {
