@@ -236,3 +236,51 @@ async fn a_rewrite_of_more_than_the_table_holds_is_refused_without_panicking() {
         other => panic!("expected a refusal before the CAS, got {other:?}"),
     }
 }
+
+/// Once a snapshot leaves a total out (here the third append takes
+/// `total-records` past `u64::MAX`), later snapshots leave it out too instead
+/// of counting again from zero.
+#[tokio::test]
+async fn a_left_out_total_stays_left_out() {
+    let (catalog, ident) = memory_table("left-out-total").await;
+    // A manifest stores record counts as `i64`.
+    let huge = i64::MAX as u64;
+    for (n, records) in [huge, huge, huge, 10].into_iter().enumerate() {
+        let table = catalog.load_table(&ident).await.unwrap();
+        let file = iceberg::spec::DataFileBuilder::default()
+            .content(iceberg::spec::DataContentType::Data)
+            .file_path(format!("memory:///data/{n}.parquet"))
+            .file_format(iceberg::spec::DataFileFormat::Parquet)
+            .file_size_in_bytes(1_000)
+            .record_count(records)
+            .partition_spec_id(table.metadata().default_partition_spec_id())
+            .partition(
+                data_file(&table, "memory:///unused", DAY, Some("fw"))
+                    .partition()
+                    .clone(),
+            )
+            .build()
+            .unwrap();
+        let tx = Transaction::new(&table);
+        let tx = tx.fast_append().add_data_files([file]).apply(tx).unwrap();
+        let table = tx.commit(&catalog).await.unwrap();
+        let summary = &table
+            .metadata()
+            .current_snapshot()
+            .unwrap()
+            .summary()
+            .additional_properties;
+        assert_eq!(summary["total-data-files"], (n + 1).to_string());
+        match n {
+            0 | 1 => assert_eq!(
+                summary["total-records"],
+                (huge * (n as u64 + 1)).to_string()
+            ),
+            _ => assert!(
+                !summary.contains_key("total-records"),
+                "snapshot {n}: total-records = {}",
+                summary["total-records"]
+            ),
+        }
+    }
+}
