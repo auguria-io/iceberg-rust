@@ -150,9 +150,38 @@ impl Transaction {
         let updated_table = Self::update_table_metadata(table, &updates)?;
 
         existing_updates.extend(updates);
-        existing_requirements.extend(requirements);
+        for requirement in requirements {
+            if !Self::implied_by(&requirement, existing_requirements) {
+                existing_requirements.push(requirement);
+            }
+        }
 
         Ok(updated_table)
+    }
+
+    /// Whether `requirement`, made by a later action against the table as the
+    /// earlier actions of this transaction left it, is implied by the
+    /// requirements already gathered.
+    ///
+    /// The catalog checks every requirement against the table the
+    /// transaction started from. A second snapshot-producing action (an
+    /// append and a rewrite in one update) asks for the branch to be at the
+    /// first action's new snapshot, which the base can never satisfy. It was
+    /// checked against the in-transaction table above, and that table is the
+    /// base plus this transaction's own updates, so the earlier requirement
+    /// on the same branch already pins it. Identical requirements are kept
+    /// once.
+    fn implied_by(requirement: &TableRequirement, existing: &[TableRequirement]) -> bool {
+        existing.iter().any(|earlier| {
+            earlier == requirement
+                || matches!(
+                    (earlier, requirement),
+                    (
+                        TableRequirement::RefSnapshotIdMatch { r#ref: a, .. },
+                        TableRequirement::RefSnapshotIdMatch { r#ref: b, .. },
+                    ) if a == b
+                )
+        })
     }
 
     /// Sets table to a new version.
