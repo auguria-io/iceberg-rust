@@ -591,6 +591,16 @@ impl FieldRange {
     }
 }
 
+/// `files` with each path once, in first-seen order.
+fn distinct_by_path(files: &[DataFile]) -> Vec<DataFile> {
+    let mut seen = HashSet::new();
+    files
+        .iter()
+        .filter(|file| seen.insert(file.file_path()))
+        .cloned()
+        .collect()
+}
+
 #[async_trait::async_trait]
 impl TransactionAction for RewriteFilesAction {
     async fn commit(self: Arc<Self>, table: &Table) -> Result<ActionCommit> {
@@ -602,8 +612,10 @@ impl TransactionAction for RewriteFilesAction {
             self.snapshot_properties.clone(),
             self.added_data_files.clone(),
             self.added_delete_files.clone(),
-            self.removed_data_files.clone(),
-            self.removed_delete_files.clone(),
+            // The summary counts removed files and records from these lists,
+            // so a file named twice must count once.
+            distinct_by_path(&self.removed_data_files),
+            distinct_by_path(&self.removed_delete_files),
         );
 
         if let Some(seq) = self.new_data_file_sequence_number {

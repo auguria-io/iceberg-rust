@@ -405,3 +405,40 @@ async fn consecutive_rewrites_do_not_keep_old_delete_only_manifests() {
     assert_eq!(delete_only.len(), 1, "{delete_only:#?}");
     assert_eq!(delete_only[0].added_snapshot_id, snapshot_id);
 }
+
+/// Naming a removed file twice removes it once, and the snapshot summary
+/// counts it once.
+#[tokio::test]
+async fn a_file_named_twice_is_counted_once() {
+    let (catalog, ident) = memory_table("named-twice").await;
+    append(&catalog, &ident, &[
+        ("a", 1, Some("fw")),
+        ("b", 1, Some("fw")),
+    ])
+    .await;
+
+    let table = catalog.load_table(&ident).await.unwrap();
+    let tx = Transaction::new(&table);
+    let tx = tx
+        .rewrite_files()
+        .delete_files([
+            file(&table, "a", 1, Some("fw")),
+            file(&table, "a", 1, Some("fw")),
+        ])
+        .add_data_files([file(&table, "a2", 1, Some("fw"))])
+        .apply(tx)
+        .unwrap();
+    let table = commit(&catalog, tx).await;
+
+    assert_eq!(live_paths(&table).await, names(&["a2", "b"]));
+    let summary = &table
+        .metadata()
+        .current_snapshot()
+        .unwrap()
+        .summary()
+        .additional_properties;
+    assert_eq!(summary["deleted-data-files"], "1");
+    assert_eq!(summary["deleted-records"], "10");
+    assert_eq!(summary["total-data-files"], "2");
+    assert_eq!(summary["total-records"], "20");
+}
