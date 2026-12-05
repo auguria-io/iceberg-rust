@@ -30,7 +30,8 @@ use crate::error::Result;
 use crate::spec::{DataFile, ManifestEntry, ManifestFile, Operation};
 use crate::table::Table;
 use crate::transaction::snapshot::{
-    DefaultManifestProcess, MergeManifestProcess, SnapshotProduceOperation, SnapshotProducer,
+    DefaultManifestProcess, ManifestMergeRule, MergeManifestProcess, SnapshotProduceOperation,
+    SnapshotProducer,
 };
 use crate::transaction::{ActionCommit, TransactionAction};
 use crate::{Error, ErrorKind};
@@ -214,6 +215,7 @@ pub struct MergeAppendAction {
     target_size_bytes: u32,
     min_count_to_merge: u32,
     merge_enabled: bool,
+    merge_rule: ManifestMergeRule,
 
     check_duplicate: bool,
     // below are properties used to create SnapshotProducer when commit
@@ -232,6 +234,7 @@ impl MergeAppendAction {
             target_size_bytes: MANIFEST_TARGET_SIZE_BYTES_DEFAULT,
             min_count_to_merge: MANIFEST_MIN_MERGE_COUNT_DEFAULT,
             merge_enabled: MANIFEST_MERGE_ENABLED_DEFAULT,
+            merge_rule: ManifestMergeRule::default(),
             check_duplicate: true,
             commit_uuid: None,
             key_metadata: None,
@@ -255,6 +258,13 @@ impl MergeAppendAction {
 
     pub fn set_merge_enabled(mut self, v: bool) -> Self {
         self.merge_enabled = v;
+        self
+    }
+
+    /// Set the rule that chooses which manifests to merge when merging is
+    /// enabled. Defaults to [`ManifestMergeRule::Packed`].
+    pub fn set_merge_rule(mut self, rule: ManifestMergeRule) -> Self {
+        self.merge_rule = rule;
         self
     }
 
@@ -348,7 +358,8 @@ impl TransactionAction for MergeAppendAction {
 
         if self.merge_enabled {
             let process =
-                MergeManifestProcess::new(self.target_size_bytes, self.min_count_to_merge);
+                MergeManifestProcess::new(self.target_size_bytes, self.min_count_to_merge)
+                    .with_rule(self.merge_rule);
             snapshot_producer.commit(FastAppendOperation, process).await
         } else {
             snapshot_producer
