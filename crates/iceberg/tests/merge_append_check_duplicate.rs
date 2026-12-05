@@ -123,3 +123,22 @@ async fn merge_append_without_check_trusts_the_caller() {
         "memory:///d/a.parquet".to_string()
     ]);
 }
+
+/// The check compares added files with the table, not with each other, so
+/// adding one path twice in one action is the caller's mistake. Debug builds
+/// catch it.
+#[cfg(debug_assertions)]
+#[tokio::test]
+#[should_panic(expected = "adds the same path more than once")]
+async fn merge_append_asserts_unique_paths_in_debug_builds() {
+    let (catalog, ident) = memory_table("dup-in-call").await;
+    let table = catalog.load_table(&ident).await.unwrap();
+    let a = data_file(&table, "memory:///d/a.parquet", 20_000, Some("fw"));
+    let tx = Transaction::new(&table);
+    let tx = tx
+        .merge_append()
+        .add_data_files([a.clone(), a])
+        .apply(tx)
+        .unwrap();
+    let _ = tx.commit(&catalog).await;
+}
