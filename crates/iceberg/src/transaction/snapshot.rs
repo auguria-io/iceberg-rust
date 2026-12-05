@@ -1006,9 +1006,14 @@ partition_struct: {:?}, partition_type: {:?}",
 /// first-fit into bins of `commit.manifest.target-size-bytes`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ManifestMergeRule {
-    /// Merge every bin of two or more manifests, except a bin holding a
-    /// manifest written by this commit while it has fewer than
-    /// `commit.manifest.min-count-to-merge` members.
+    /// The existing rule. Merge every bin of two or more manifests, except
+    /// the bin holding the first manifest in list order while it has fewer
+    /// than `commit.manifest.min-count-to-merge` members.
+    ///
+    /// The exception is meant for this commit's new manifest, but this
+    /// implementation lists existing manifests before new ones, so the first
+    /// manifest is the oldest existing one. The bin that receives new
+    /// manifests is therefore merged on every commit once it holds two.
     #[default]
     Packed,
     /// Bound how often an entry is rewritten. A manifest of at least half the
@@ -1148,9 +1153,9 @@ impl MergeManifestManager {
                 .pack(group_manifests, weight)
                 .into_iter()
                 .map(|bin| {
-                    //  if the bin has the first manifest (the new data files or an appended manifest file) then only
-                    //  merge it if the number of manifests is above the minimum count. this is applied only to bins
-                    //  with an in-memory manifest so that large manifests don't prevent merging older groups.
+                    // Hold back the bin with the first manifest in list order until it has the
+                    // minimum count. Existing manifests come first in the list, so that is the
+                    // oldest existing manifest, not this commit's (see `ManifestMergeRule::Packed`).
                     let held_back = bin.contains(first_manifest) && bin.len() < min_count;
                     let merge = bin.len() > 1 && !held_back;
                     (bin, merge)
