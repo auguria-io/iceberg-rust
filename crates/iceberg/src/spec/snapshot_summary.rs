@@ -490,31 +490,38 @@ fn update_totals(
     added_property: &str,
     removed_property: &str,
 ) {
-    let previous_total = previous_summary.map_or(0, |previous_summary| {
-        previous_summary
-            .additional_properties
-            .get(total_property)
-            .map_or(0, |value| value.parse::<u64>().unwrap())
-    });
-
-    let mut new_total = previous_total;
-    if let Some(value) = summary
-        .additional_properties
-        .get(added_property)
-        .map(|value| value.parse::<u64>().unwrap())
-    {
-        new_total += value;
+    // Like Java's `SnapshotProducer.updateTotal`: a total is written only
+    // when the parent snapshot has it (the first snapshot starts from zero),
+    // and is left out when a value does not parse or the total would leave
+    // the `u64` range. Once left out, it stays out in later snapshots rather
+    // than restarting from zero.
+    let new_total = (|| {
+        let mut total = match previous_summary {
+            None => 0,
+            Some(previous) => previous
+                .additional_properties
+                .get(total_property)?
+                .parse::<u64>()
+                .ok()?,
+        };
+        if let Some(added) = summary.additional_properties.get(added_property) {
+            total = total.checked_add(added.parse().ok()?)?;
+        }
+        if let Some(removed) = summary.additional_properties.get(removed_property) {
+            total = total.checked_sub(removed.parse().ok()?)?;
+        }
+        Some(total)
+    })();
+    match new_total {
+        Some(total) => {
+            summary
+                .additional_properties
+                .insert(total_property.to_string(), total.to_string());
+        }
+        None => {
+            summary.additional_properties.remove(total_property);
+        }
     }
-    if let Some(value) = summary
-        .additional_properties
-        .get(removed_property)
-        .map(|value| value.parse::<u64>().unwrap())
-    {
-        new_total -= value;
-    }
-    summary
-        .additional_properties
-        .insert(total_property.to_string(), new_total.to_string());
 }
 
 #[cfg(test)]
@@ -1017,5 +1024,93 @@ mod tests {
                 .iter()
                 .all(|(k, _)| !k.starts_with(CHANGED_PARTITION_PREFIX))
         );
+    }
+
+    #[test]
+    fn update_totals_keeps_a_left_out_total_out() {
+        let added = || Summary {
+            operation: Operation::Append,
+            additional_properties: HashMap::from([(ADDED_RECORDS.to_string(), "10".to_string())]),
+        };
+
+        // A parent without the total: the new snapshot has none either.
+        let parent = Summary {
+            operation: Operation::Append,
+            additional_properties: HashMap::new(),
+        };
+        let mut summary = added();
+        update_totals(
+            &mut summary,
+            Some(&parent),
+            TOTAL_RECORDS,
+            ADDED_RECORDS,
+            DELETED_RECORDS,
+        );
+        assert!(!summary.additional_properties.contains_key(TOTAL_RECORDS));
+
+        // No parent at all (the first snapshot): count from zero.
+        let mut summary = added();
+        update_totals(
+            &mut summary,
+            None,
+            TOTAL_RECORDS,
+            ADDED_RECORDS,
+            DELETED_RECORDS,
+        );
+        assert_eq!(summary.additional_properties[TOTAL_RECORDS], "10");
+
+        // A parent total that does not parse is left out, not a panic.
+        let parent = Summary {
+            operation: Operation::Append,
+            additional_properties: HashMap::from([(TOTAL_RECORDS.to_string(), "x".to_string())]),
+        };
+        let mut summary = added();
+        update_totals(
+            &mut summary,
+            Some(&parent),
+            TOTAL_RECORDS,
+            ADDED_RECORDS,
+            DELETED_RECORDS,
+        );
+        assert!(!summary.additional_properties.contains_key(TOTAL_RECORDS));
+    }
+
+    #[test]
+    fn update_totals_leaves_out_a_total_that_would_go_below_zero() {
+        let previous = Summary {
+            operation: Operation::Append,
+            additional_properties: HashMap::from([(TOTAL_RECORDS.to_string(), "20".to_string())]),
+        };
+        let mut summary = Summary {
+            operation: Operation::Replace,
+            additional_properties: HashMap::from([
+                (ADDED_RECORDS.to_string(), "10".to_string()),
+                (DELETED_RECORDS.to_string(), "60".to_string()),
+            ]),
+        };
+        update_totals(
+            &mut summary,
+            Some(&previous),
+            TOTAL_RECORDS,
+            ADDED_RECORDS,
+            DELETED_RECORDS,
+        );
+        assert!(!summary.additional_properties.contains_key(TOTAL_RECORDS));
+
+        let mut summary = Summary {
+            operation: Operation::Replace,
+            additional_properties: HashMap::from([
+                (ADDED_RECORDS.to_string(), "10".to_string()),
+                (DELETED_RECORDS.to_string(), "30".to_string()),
+            ]),
+        };
+        update_totals(
+            &mut summary,
+            Some(&previous),
+            TOTAL_RECORDS,
+            ADDED_RECORDS,
+            DELETED_RECORDS,
+        );
+        assert_eq!(summary.additional_properties[TOTAL_RECORDS], "0");
     }
 }
