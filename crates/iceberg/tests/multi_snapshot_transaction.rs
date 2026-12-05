@@ -62,13 +62,28 @@ async fn append_then_rewrite_commit_as_one_update() {
         .set_check_duplicate(false)
         .set_merge_enabled(true)
         .set_merge_rule(ManifestMergeRule::SealedSize)
-        .add_data_files([data_file(&table, "memory:///data/c.parquet", DAY, Some("fw"))])
+        .add_data_files([data_file(
+            &table,
+            "memory:///data/c.parquet",
+            DAY,
+            Some("fw"),
+        )])
         .apply(tx)
         .unwrap();
     let tx = tx
         .rewrite_files()
-        .delete_files([data_file(&table, "memory:///data/a.parquet", DAY, Some("fw"))])
-        .add_data_files([data_file(&table, "memory:///data/a2.parquet", DAY, Some("fw"))])
+        .delete_files([data_file(
+            &table,
+            "memory:///data/a.parquet",
+            DAY,
+            Some("fw"),
+        )])
+        .add_data_files([data_file(
+            &table,
+            "memory:///data/a2.parquet",
+            DAY,
+            Some("fw"),
+        )])
         .set_partition_pruning(true)
         .apply(tx)
         .unwrap();
@@ -84,7 +99,11 @@ async fn append_then_rewrite_commit_as_one_update() {
     };
     assert_eq!(after.metadata().snapshots().count(), snapshots_before + 2);
     assert_eq!(
-        after.metadata().properties().get("test.log-seq").map(String::as_str),
+        after
+            .metadata()
+            .properties()
+            .get("test.log-seq")
+            .map(String::as_str),
         Some("7")
     );
     let reloaded = catalog.load_table(&ident).await.unwrap();
@@ -104,8 +123,18 @@ async fn rewrite_then_append_commit_as_one_update() {
     let tx = Transaction::new(&table);
     let tx = tx
         .rewrite_files()
-        .delete_files([data_file(&table, "memory:///data/b.parquet", DAY, Some("fw"))])
-        .add_data_files([data_file(&table, "memory:///data/b2.parquet", DAY, Some("fw"))])
+        .delete_files([data_file(
+            &table,
+            "memory:///data/b.parquet",
+            DAY,
+            Some("fw"),
+        )])
+        .add_data_files([data_file(
+            &table,
+            "memory:///data/b2.parquet",
+            DAY,
+            Some("fw"),
+        )])
         .apply(tx)
         .unwrap();
     let tx = tx
@@ -148,8 +177,18 @@ async fn a_stale_base_is_still_refused() {
         .unwrap();
     let tx = tx
         .rewrite_files()
-        .delete_files([data_file(&table, "memory:///data/a.parquet", DAY, Some("fw"))])
-        .add_data_files([data_file(&table, "memory:///data/a2.parquet", DAY, Some("fw"))])
+        .delete_files([data_file(
+            &table,
+            "memory:///data/a.parquet",
+            DAY,
+            Some("fw"),
+        )])
+        .add_data_files([data_file(
+            &table,
+            "memory:///data/a2.parquet",
+            DAY,
+            Some("fw"),
+        )])
         .apply(tx)
         .unwrap();
     match tx.commit_exact_base(&catalog, base).await {
@@ -166,18 +205,33 @@ async fn a_rewrite_of_more_than_the_table_holds_is_refused_without_panicking() {
     // The table holds 2 files (20 records); the rewrite names 5 that are not
     // live (50 records). The snapshot totals would go below zero.
     let gone: Vec<_> = (0..5)
-        .map(|i| data_file(&table, &format!("memory:///data/gone-{i}.parquet"), DAY, Some("fw")))
+        .map(|i| {
+            data_file(
+                &table,
+                &format!("memory:///data/gone-{i}.parquet"),
+                DAY,
+                Some("fw"),
+            )
+        })
         .collect();
     let tx = Transaction::new(&table);
     let tx = tx
         .rewrite_files()
         .delete_files(gone)
-        .add_data_files([data_file(&table, "memory:///data/out.parquet", DAY, Some("fw"))])
+        .add_data_files([data_file(
+            &table,
+            "memory:///data/out.parquet",
+            DAY,
+            Some("fw"),
+        )])
         .apply(tx)
         .unwrap();
     match tx.commit_exact_base(&catalog, base).await {
         Err(ExactCommitError::BeforeCas { source }) => {
-            assert!(source.to_string().contains("not in the current snapshot"), "{source}");
+            assert!(
+                source.to_string().contains("not in the current snapshot"),
+                "{source}"
+            );
         }
         other => panic!("expected a refusal before the CAS, got {other:?}"),
     }
