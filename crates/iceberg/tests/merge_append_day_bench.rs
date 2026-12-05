@@ -27,6 +27,9 @@
 //! - `BENCH_COMMITS`: commits in the run (default 8640: one every 10 s for a day)
 //! - `BENCH_ROLL`: commits between rolling compactions of the files appended
 //!   since the last one (default 90; 0 for none)
+//! - `BENCH_PRUNE`: `1` gives each rolling rewrite the data sequence range
+//!   of its inputs (`set_removed_sequence_range`), so it reads only the
+//!   manifests written since the last roll (default off)
 //! - `BENCH_STAT_COLS`: columns with statistics in each entry (default 110)
 //! - `BENCH_REPORTS`: progress lines over the run (default 8)
 //!
@@ -217,11 +220,12 @@ async fn merge_append_cost_over_a_day() {
     let roll: usize = env("BENCH_ROLL", 90);
     let stat_cols: usize = env("BENCH_STAT_COLS", 110);
     let reports: usize = env("BENCH_REPORTS", 8);
+    let prune = env("BENCH_PRUNE", 0u8) == 1;
     let every = (commits / reports.max(1)).max(1);
 
     let (catalog, ident) = hot_table().await;
     println!(
-        "rule={rule:?} commits={commits} roll={roll} stat_cols={stat_cols} retain={RETAIN} target=8MiB min_count=100"
+        "rule={rule:?} commits={commits} roll={roll} prune={prune} stat_cols={stat_cols} retain={RETAIN} target=8MiB min_count=100"
     );
     println!(
         "commit |    live  mfs   mf_MiB |  app_ms   app_p50  app_p95  app_max | merged_MiB/commit | rw_ms    | snapshots"
@@ -229,6 +233,8 @@ async fn merge_append_cost_over_a_day() {
 
     let mut serial = 0u64;
     let mut since_roll: Vec<DataFile> = vec![];
+    // Data sequence numbers of the first and last append since the last roll.
+    let mut roll_seqs: Option<(i64, i64)> = None;
     let mut window = Window::default();
     let wall = Instant::now();
     for c in 1..=commits {
@@ -258,6 +264,12 @@ async fn merge_append_cost_over_a_day() {
             .apply(tx)
             .unwrap();
         let table = tx.commit(&catalog).await.unwrap();
+        let seq = table
+            .metadata()
+            .current_snapshot()
+            .unwrap()
+            .sequence_number();
+        roll_seqs = Some(roll_seqs.map_or((seq, seq), |(oldest, _)| (oldest, seq)));
         window
             .append_ms
             .push(started.elapsed().as_secs_f64() * 1_000.0);
@@ -293,12 +305,14 @@ async fn merge_append_cost_over_a_day() {
                 .collect();
             let started = Instant::now();
             let tx = Transaction::new(&table);
-            let tx = tx
+            let mut action = tx
                 .rewrite_files()
                 .add_data_files(added)
-                .delete_files(std::mem::take(&mut since_roll))
-                .apply(tx)
-                .unwrap();
+                .delete_files(std::mem::take(&mut since_roll));
+            if let (true, Some((oldest, newest))) = (prune, roll_seqs.take()) {
+                action = action.set_removed_sequence_range(oldest, newest);
+            }
+            let tx = action.apply(tx).unwrap();
             let table = tx.commit(&catalog).await.unwrap();
             window
                 .rewrite_ms
