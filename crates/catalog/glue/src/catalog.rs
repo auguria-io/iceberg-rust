@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -22,11 +23,12 @@ use std::sync::Arc;
 use anyhow::anyhow;
 use async_trait::async_trait;
 use aws_config::retry::RetryConfig;
+use aws_sdk_glue::config::{ProvideCredentials, SharedCredentialsProvider};
 use aws_sdk_glue::operation::create_table::CreateTableError;
 use aws_sdk_glue::operation::update_table::UpdateTableError;
 use aws_sdk_glue::types::TableInput;
 use iceberg::io::{
-    FileIO, S3_ACCESS_KEY_ID, S3_ENDPOINT, S3_REGION, S3_SECRET_ACCESS_KEY, S3_SESSION_TOKEN,
+    self, FileIO, S3_ACCESS_KEY_ID, S3_ENDPOINT, S3_REGION, S3_SECRET_ACCESS_KEY, S3_SESSION_TOKEN,
 };
 use iceberg::spec::{TableMetadata, TableMetadataBuilder};
 use iceberg::table::Table;
@@ -71,7 +73,34 @@ impl Default for GlueCatalogBuilder {
             catalog_id: None,
             warehouse: "".to_string(),
             props: HashMap::new(),
+            credentials_provider: None,
+            file_io_extensions: io::Extensions::default(),
         })
+    }
+}
+
+impl GlueCatalogBuilder {
+    /// Sets where the Glue client gets its credentials from. It asks again
+    /// whenever they end, and it ignores credentials in the properties.
+    ///
+    /// The table files are read and written with a [`FileIO`], which has its
+    /// own credentials: see [`Self::with_file_io_extension`].
+    pub fn with_credentials_provider(
+        mut self,
+        provider: impl ProvideCredentials + 'static,
+    ) -> Self {
+        self.0.credentials_provider = Some(SharedCredentialsProvider::new(provider));
+        self
+    }
+
+    /// Adds an extension to the catalog's [`FileIO`], and so to that of every
+    /// table it returns. With a
+    /// [`CustomAwsCredentialLoader`](iceberg::io::CustomAwsCredentialLoader),
+    /// each request to S3 is signed with what the loader returns at that time,
+    /// and credentials in the properties are ignored.
+    pub fn with_file_io_extension<T: Any + Send + Sync>(mut self, ext: T) -> Self {
+        self.0.file_io_extensions.add(ext);
+        self
     }
 }
 
@@ -137,6 +166,8 @@ pub(crate) struct GlueCatalogConfig {
     catalog_id: Option<String>,
     warehouse: String,
     props: HashMap<String, String>,
+    credentials_provider: Option<SharedCredentialsProvider>,
+    file_io_extensions: io::Extensions,
 }
 
 struct GlueClient(aws_sdk_glue::Client);
@@ -215,10 +246,14 @@ impl GlueCatalog {
         if single_attempt {
             client_config = client_config.retry_config(RetryConfig::disabled());
         }
+        if let Some(provider) = &config.credentials_provider {
+            client_config = client_config.credentials_provider(provider.clone());
+        }
         let client = aws_sdk_glue::Client::from_conf(client_config.build());
 
         let file_io = FileIO::from_path(&config.warehouse)?
             .with_props(file_io_props)
+            .with_extensions(config.file_io_extensions.clone())
             .build()?;
 
         Ok(GlueCatalog {
@@ -905,5 +940,142 @@ impl Catalog for GlueCatalog {
         commit: TableCommit,
     ) -> ExactCommitResult<Table> {
         self.update_table_exact_impl(base, commit).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use aws_credential_types::Credentials;
+    use aws_credential_types::provider::future;
+    use iceberg::io::{AwsCredential, AwsCredentialLoad, CustomAwsCredentialLoader};
+    use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
+    use mockito::{Matcher, Mock, Server, ServerGuard};
+    use serde_json::json;
+
+    use super::*;
+
+    /// Hands out other credentials each time. They have ended when the next
+    /// request is made.
+    #[derive(Debug, Clone, Default)]
+    struct Renewing(Arc<AtomicUsize>);
+
+    impl Renewing {
+        fn next(&self) -> String {
+            format!("key{}", self.0.fetch_add(1, Ordering::SeqCst))
+        }
+    }
+
+    impl ProvideCredentials for Renewing {
+        fn provide_credentials<'a>(&'a self) -> future::ProvideCredentials<'a>
+        where Self: 'a {
+            let end = std::time::SystemTime::now();
+            let credentials = Credentials::new(self.next(), "secret", None, Some(end), "test");
+            future::ProvideCredentials::ready(Ok(credentials))
+        }
+    }
+
+    #[async_trait]
+    impl AwsCredentialLoad for Renewing {
+        async fn load_credential(
+            &self,
+            _: reqwest::Client,
+        ) -> anyhow::Result<Option<AwsCredential>> {
+            Ok(Some(AwsCredential {
+                access_key_id: self.next(),
+                secret_access_key: "secret".to_string(),
+                session_token: None,
+                expires_in: None,
+            }))
+        }
+    }
+
+    const METADATA: &str = "s3://bucket/db/t/metadata/00000-a.metadata.json";
+
+    /// One `load_table`: a request to Glue and one to S3, signed with these keys.
+    async fn expect_load(server: &mut ServerGuard, glue_key: &str, s3_key: &str) -> [Mock; 2] {
+        let signed = |key| Matcher::Regex(format!("Credential={key}/"));
+        let schema = Schema::builder()
+            .with_fields([
+                NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+            ])
+            .build()
+            .unwrap();
+        let creation = TableCreation::builder()
+            .name("t".to_string())
+            .location("s3://bucket/db/t".to_string())
+            .schema(schema)
+            .build();
+        let metadata = TableMetadataBuilder::from_table_creation(creation)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        let table = json!({"Table": {
+            "Name": "t", "DatabaseName": "db", "Parameters": {"metadata_location": METADATA},
+        }});
+        let glue = server
+            .mock("POST", "/")
+            .match_header("x-amz-target", "AWSGlue.GetTable")
+            .match_header("authorization", signed(glue_key))
+            .with_body(table.to_string());
+        let s3 = server
+            .mock("GET", METADATA.strip_prefix("s3:/").unwrap())
+            .match_header("authorization", signed(s3_key))
+            .with_body(serde_json::to_vec(&metadata).unwrap());
+        [glue.create_async().await, s3.create_async().await]
+    }
+
+    fn props(server: &ServerGuard) -> HashMap<String, String> {
+        [
+            (GLUE_CATALOG_PROP_WAREHOUSE, "s3://bucket".to_string()),
+            (GLUE_CATALOG_PROP_URI, server.url()),
+            (AWS_REGION_NAME, "us-east-1".to_string()),
+            (AWS_ACCESS_KEY_ID, "fixed".to_string()),
+            (AWS_SECRET_ACCESS_KEY, "secret".to_string()),
+        ]
+        .map(|(k, v)| (k.to_string(), v))
+        .into()
+    }
+
+    async fn load(catalog: &GlueCatalog, expected: [Mock; 2]) -> Table {
+        let ident = TableIdent::from_strs(["db", "t"]).unwrap();
+        let table = catalog.load_table(&ident).await.unwrap();
+        for mock in expected {
+            mock.assert_async().await;
+        }
+        table
+    }
+
+    #[tokio::test]
+    async fn credentials_are_asked_for_again_for_glue_and_for_files() {
+        let mut server = Server::new_async().await;
+        let files = CustomAwsCredentialLoader::new(Arc::new(Renewing::default()));
+        let catalog = GlueCatalogBuilder::default()
+            .with_credentials_provider(Renewing::default())
+            .with_file_io_extension(files)
+            .load("test", props(&server))
+            .await
+            .unwrap();
+        for key in ["key0", "key1"] {
+            let expected = expect_load(&mut server, key, key).await;
+            let table = load(&catalog, expected).await;
+            let file_io = table.file_io().clone().into_builder();
+            assert!(file_io.extension::<CustomAwsCredentialLoader>().is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn fixed_credentials_are_used_as_before() {
+        let mut server = Server::new_async().await;
+        let catalog = GlueCatalogBuilder::default()
+            .load("test", props(&server))
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let expected = expect_load(&mut server, "fixed", "fixed").await;
+            load(&catalog, expected).await;
+        }
     }
 }

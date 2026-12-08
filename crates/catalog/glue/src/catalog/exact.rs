@@ -266,6 +266,8 @@ mod tests {
             catalog_id: None,
             warehouse: warehouse.clone(),
             props,
+            credentials_provider: None,
+            file_io_extensions: Default::default(),
         })
         .await
         .unwrap();
@@ -672,6 +674,8 @@ mod tests {
             catalog_id: None,
             warehouse: temp_dir.path().display().to_string(),
             props: HashMap::from([("single-attempt-requests".into(), "TRUE".into())]),
+            credentials_provider: None,
+            file_io_extensions: Default::default(),
         })
         .await;
         assert_eq!(invalid.unwrap_err().kind(), iceberg::ErrorKind::DataInvalid);
