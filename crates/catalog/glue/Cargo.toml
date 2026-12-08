@@ -39,6 +39,8 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+aws-credential-types = "1.2"
 iceberg_test_utils = { path = "../../test_utils", features = ["tests"] }
 mockito = { workspace = true }
+reqwest = { workspace = true }
 tempfile = { workspace = true }
